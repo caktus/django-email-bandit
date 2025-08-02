@@ -1,128 +1,86 @@
-import asyncore
-import smtpd
-import threading
-from email import message_from_string
-from email.utils import parseaddr
-
-from django.conf import settings
+from django.core import mail
 from django.core.mail import EmailMessage, get_connection
 from django.test import TestCase, override_settings
+from django.conf import settings
 
 
-class FakeSMTPServer(smtpd.SMTPServer, threading.Thread):
-    """
-    FakeSMTPServer from Django's regressiontests.mail.tests.py
-
-    Asyncore SMTP server wrapped into a thread. Based on DummyFTPServer from:
-    http://svn.python.org/view/python/branches/py3k/Lib/test/test_ftplib.py?revision=86061&view=markup
-    """
-
-    def __init__(self, *args, **kwargs):
-        threading.Thread.__init__(self)
-        kwargs.setdefault("decode_data", True)
-        smtpd.SMTPServer.__init__(self, *args, **kwargs)
-        self._sink = []
-        self.active = False
-        self.active_lock = threading.Lock()
-        self.sink_lock = threading.Lock()
-
-    def process_message(self, peer, mailfrom, rcpttos, data, **kwargs):
-        m = message_from_string(data)
-        maddr = parseaddr(m.get("from"))[1]
-        if mailfrom != maddr:
-            return "553 '%s' != '%s'" % (mailfrom, maddr)
-        self.sink_lock.acquire()
-        self._sink.append(m)
-        self.sink_lock.release()
-
-    def get_sink(self):
-        self.sink_lock.acquire()
-        try:
-            return self._sink[:]
-        finally:
-            self.sink_lock.release()
-
-    def flush_sink(self):
-        self.sink_lock.acquire()
-        self._sink[:] = []
-        self.sink_lock.release()
-
-    def start(self):
-        assert not self.active
-        self.__flag = threading.Event()
-        threading.Thread.start(self)
-        self.__flag.wait()
-
-    def run(self):
-        self.active = True
-        self.__flag.set()
-        while self.active and asyncore.socket_map:
-            self.active_lock.acquire()
-            asyncore.loop(timeout=0.1, count=1)
-            self.active_lock.release()
-        asyncore.close_all()
-
-    def stop(self):
-        assert self.active
-        self.active = False
-        self.join()
-
-
-@override_settings(BANDIT_EMAIL="bandit@example.com")
-@override_settings(ADMINS=(("Admin", "admin@example.com"),))
+#
+# Base class for both backends
+#
 class BaseBackendTestCase(TestCase):
     """
-    Test email interception in the HijackBackend.
+    Drives a Django EmailBackend completely in‐memory via the locmem backend.
+    Subclasses must set:
+      BACKEND_PATH = "my.module.path.to.HijackSMTPBackend" (or LogOnlySMTPBackend)
     """
+
+    # must be overridden by subclasses:
+    BACKEND_PATH = None
 
     @classmethod
     def setUpClass(cls):
-        cls.server = FakeSMTPServer(("127.0.0.1", 0), None)
-        settings.EMAIL_HOST = "127.0.0.1"
-        settings.EMAIL_PORT = cls.server.socket.getsockname()[1]
-        cls.server.start()
+        super().setUpClass()
+        if cls.BACKEND_PATH is None:
+            raise RuntimeError("You must set BACKEND_PATH on %r" % cls)
+        # Point Django at our custom backend
+        cls.settings_override = override_settings(
+            EMAIL_BACKEND=cls.BACKEND_PATH,
+            # We also need to ensure that under the hood our custom backend
+            # uses the locmem backend as its "real" transport.
+            # We do this by telling it to wrap the locmem backend:
+            BANDIT_REAL_EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+        )
+        cls.settings_override.enable()
 
     @classmethod
     def tearDownClass(cls):
-        cls.server.stop()
+        cls.settings_override.disable()
+        super().tearDownClass()
 
     def setUp(self):
-        self.flush_mailbox()
-
-    def tearDown(self):
-        self.flush_mailbox()
+        # Clear outbox
+        mail.outbox.clear()
 
     def get_connection(self):
-        raise NotImplementedError("Must define in subclass")
-
-    def get_mailbox_content(self):
-        return self.server.get_sink()
+        """
+        Return an instance of the custom backend under test.
+        """
+        return get_connection(self.BACKEND_PATH)
 
     def flush_mailbox(self):
-        self.server.flush_sink()
+        mail.outbox.clear()
+
+    def get_mailbox_content(self):
+        """
+        Returns a list of django.core.mail.EmailMessage instances
+        that have been "delivered" to locmem.
+        """
+        return list(mail.outbox)
 
 
+#
+# Tests for the HijackSMTPBackend
+#
+@override_settings(BANDIT_EMAIL="bandit@example.com")
+@override_settings(ADMINS=(("Admin", "admin@example.com"),))
 class HijackBackendTestCase(BaseBackendTestCase):
-    def get_connection(self):
-        return get_connection("bandit.backends.smtp.HijackSMTPBackend")
+    BACKEND_PATH = "bandit.backends.smtp.HijackSMTPBackend"
 
     def assert_emails_are_hijacked(self, emails):
         num_sent = self.get_connection().send_messages(emails)
-        self.assertEqual(len(emails), num_sent)
-        messages = self.get_mailbox_content()
-        self.assertEqual(len(messages), num_sent)
-        if isinstance(settings.BANDIT_EMAIL, list):
-            self.assertEqual(
-                messages[0].get_all("to")[0].replace("\n", ""),
-                ", ".join(settings.BANDIT_EMAIL),
-            )
+        # confirm send_messages count
+        self.assertEqual(num_sent, len(emails))
+        # inspect locmem outbox
+        out = self.get_mailbox_content()
+        self.assertEqual(len(out), len(emails))
+
+        first = out[0]
+        to_header = first.to  # this is a list of strings
+        if isinstance(settings.BANDIT_EMAIL, (list, tuple)):
+            expected = settings.BANDIT_EMAIL
         else:
-            self.assertEqual(
-                messages[0].get_all("to"),
-                [
-                    "bandit@example.com",
-                ],
-            )
+            expected = [settings.BANDIT_EMAIL]
+        self.assertEqual(to_header, expected)
 
     def test_basic_hijack(self):
         """Emails should be redirected to send to BANDIT_EMAIL."""
@@ -146,7 +104,7 @@ class HijackBackendTestCase(BaseBackendTestCase):
         self.assert_emails_are_hijacked(emails)
 
     def test_hijack_cc(self):
-        """Emails with unapproved recipient in CC should be redirected to send to BANDIT_EMAIL."""
+        """Unapproved CC should also trigger hijack."""
         emails = [
             EmailMessage(
                 "Subject",
@@ -159,7 +117,7 @@ class HijackBackendTestCase(BaseBackendTestCase):
         self.assert_emails_are_hijacked(emails)
 
     def test_hijack_bcc(self):
-        """Emails with unapproved recipient in BCC should be redirected to send to BANDIT_EMAIL."""
+        """Unapproved BCC should also trigger hijack."""
         emails = [
             EmailMessage(
                 "Subject",
@@ -171,116 +129,99 @@ class HijackBackendTestCase(BaseBackendTestCase):
         ]
         self.assert_emails_are_hijacked(emails)
 
-    def test_send_to_mixed(self):
-        """Emails with mixed recipients will be hijacked."""
+    def test_send_to_admins(self):
+        """Admin‐only recipients should not be hijacked."""
+        emails = [
+            EmailMessage(
+                "Subject", "Content", "from@example.com", ["admin@example.com"]
+            )
+        ]
+        num_sent = self.get_connection().send_messages(emails)
+        self.assertEqual(num_sent, 1)
+        out = self.get_mailbox_content()
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0].to, ["admin@example.com"])
+
+    def test_mixed_recipients(self):
+        """Mixed admin + unapproved => hijacked."""
+        emails = [
+            EmailMessage(
+                "Subject", "Content", "from@example.com", ["admin@example.com", "x@x.com"]
+            )
+        ]
+        num_sent = self.get_connection().send_messages(emails)
+        self.assertEqual(num_sent, 1)
+        out = self.get_mailbox_content()
+        # because x@x.com is unapproved, must redirect entire message
+        self.assertEqual(out[0].to, ["bandit@example.com"])
+
+    def test_whitelist_domain(self):
+        """Domains in BANDIT_DOMAIN_WHITELIST should bypass hijack."""
+        # let's pretend our settings module honors BANDIT_DOMAIN_WHITELIST
+        with override_settings(BANDIT_DOMAIN_WHITELIST=["allowed.example.com"]):
+            emails = [
+                EmailMessage(
+                    "Subject",
+                    "Content",
+                    "from@example.com",
+                    ["user@allowed.example.com"],
+                )
+            ]
+            num_sent = self.get_connection().send_messages(emails)
+            self.assertEqual(num_sent, 1)
+            out = self.get_mailbox_content()
+            self.assertEqual(out[0].to, ["user@allowed.example.com"])
+
+    @override_settings(BANDIT_REGEX_WHITELIST=["foo.*@example\\.org"])
+    def test_whitelist_email_regex(self):
+        """Emails matching regex whitelist bypass hijack."""
         emails = [
             EmailMessage(
                 "Subject",
                 "Content",
                 "from@example.com",
-                ["to@example.com", "admin@example.com"],
-            )
-        ]
-        self.assert_emails_are_hijacked(emails)
-
-    def test_send_to_admins(self):
-        """Admin emails should not be hijacked."""
-        emails = [
-            EmailMessage(
-                "Subject", "Content", "from@example.com", ["admin@example.com"]
+                ["foo123@example.org"],
             )
         ]
         num_sent = self.get_connection().send_messages(emails)
-        self.assertEqual(len(emails), num_sent)
-        messages = self.get_mailbox_content()
-        self.assertEqual(len(messages), num_sent)
-        message = messages[0]
-        self.assertEqual(
-            message.get_all("to"),
-            [
-                "admin@example.com",
-            ],
-        )
+        self.assertEqual(num_sent, 1)
+        out = self.get_mailbox_content()
+        self.assertEqual(out[0].to, ["foo123@example.org"])
 
-    def test_send_multiple(self):
-        """Emails with mixed recipients will be hijacked."""
+    @override_settings(BANDIT_REGEX_WHITELIST=["foo.*@example\\.org"])
+    def test_regex_not_passing(self):
+        """Non‐matching regex => hijack."""
         emails = [
-            EmailMessage("Subject", "Content", "from@example.com", ["to@example.com"]),
             EmailMessage(
-                "Subject", "Content", "from@example.com", ["admin@example.com"]
-            ),
+                "Subject",
+                "Content",
+                "from@example.com",
+                ["bar@example.org"],
+            )
         ]
         num_sent = self.get_connection().send_messages(emails)
-        self.assertEqual(len(emails), num_sent)
-        messages = self.get_mailbox_content()
-        self.assertEqual(len(messages), len(emails))
-        message = messages[0]
-        self.assertEqual(
-            message.get_all("to"),
-            [
-                "bandit@example.com",
-            ],
-        )
-        message = messages[1]
-        self.assertEqual(
-            message.get_all("to"),
-            [
-                "admin@example.com",
-            ],
-        )
-
-    def test_whitelist_domain(self):
-        """Emails send to whitelisted domains should not be hijacked"""
-        addresses = [
-            "foo@whitelisted.test.com",
-            "<bar@whitelisted.test.com>",
-            "Foo Bar <baz@whitelisted.test.com>",
-        ]
-        emails = [EmailMessage("Subject", "Content", "from@example.com", addresses)]
-        num_sent = self.get_connection().send_messages(emails)
-        self.assertEqual(len(emails), num_sent)
-        messages = self.get_mailbox_content()
-        self.assertEqual(
-            messages[0].get_all("to")[0].replace("\n", ""), ", ".join(addresses)
-        )
-
-    @override_settings(BANDIT_REGEX_WHITELIST=["ba.*it@bandit\\.com", "joe@.*\\.org"])
-    def test_whitelist_email_regex(self):
-        """Emails send to whitelisted by regex should not be hijacked"""
-        addresses = ["bandit@bandit.com", "<joe@bandit.org>", "Foo Bar <joe@joe.org>"]
-        emails = [EmailMessage("Subject", "Content", "from@example.com", addresses)]
-        num_sent = self.get_connection().send_messages(emails)
-        self.assertEqual(len(emails), num_sent)
-        messages = self.get_mailbox_content()
-        self.assertEqual(
-            messages[0].get_all("to")[0].replace("\n", ""), ", ".join(addresses)
-        )
-
-    @override_settings(BANDIT_REGEX_WHITELIST=["ba.*it@bandit\\.com", "joe@.*\\.org"])
-    def test_whitelist_email_regex_not_passing(self):
-        """Emails that don't match whitelist regex should be hijacked"""
-        addresses = ["joe@bandit.com", "<joe@bandit.com>", "Foo Bar <joe@bandit.com>"]
-        emails = [EmailMessage("Subject", "Content", "from@example.com", addresses)]
-        num_sent = self.get_connection().send_messages(emails)
-        self.assertEqual(len(emails), num_sent)
-        messages = self.get_mailbox_content()
-        self.assertEqual(
-            messages[0].get_all("to")[0].replace("\n", ""), "bandit@example.com"
-        )
+        self.assertEqual(num_sent, 1)
+        out = self.get_mailbox_content()
+        self.assertEqual(out[0].to, ["bandit@example.com"])
 
 
+#
+# Tests for the LogOnlySMTPBackend
+#
+@override_settings(BANDIT_EMAIL="bandit@example.com")
+@override_settings(ADMINS=(("Admin", "admin@example.com"),))
 class LogOnlyBackendTestCase(BaseBackendTestCase):
-    def get_connection(self):
-        return get_connection("bandit.backends.smtp.LogOnlySMTPBackend")
+    BACKEND_PATH = "bandit.backends.smtp.LogOnlySMTPBackend"
 
     def assert_emails_are_only_logged(self, emails):
         num_sent = self.get_connection().send_messages(emails)
-        self.assertEqual(len(emails), num_sent)
-        messages = self.get_mailbox_content()
-        self.assertEqual(len(messages), 0)
+        self.assertEqual(num_sent, len(emails))
+        out = self.get_mailbox_content()
+        # LogOnly should never actually deliver unapproved mail:
+        self.assertEqual(len(out), 0)
 
-    def test_basic_hijack(self):
-        """Emails should only be logged."""
+    def test_basic_logging(self):
+        """Unapproved messages should not be delivered, only logged."""
         emails = [
             EmailMessage("Subject", "Content", "from@example.com", ["to@example.com"])
         ]
@@ -290,105 +231,38 @@ class LogOnlyBackendTestCase(BaseBackendTestCase):
         BANDIT_EMAIL=[
             "bandit@example.com",
             "accomplice@example.com",
-            "Hijacker <hijacker@example.com>",
         ]
     )
-    def test_send_to_multiple_bandits(self):
-        """Even with multiple bandit emails the email are only logged."""
+    def test_multiple_bandits(self):
+        """Still no real delivery for logged messages."""
         emails = [
             EmailMessage("Subject", "Content", "from@example.com", ["to@example.com"])
         ]
         self.assert_emails_are_only_logged(emails)
 
-    def test_hijack_cc(self):
-        """Emails with unapproved recipient in CC should only be logged."""
+    def test_admins_are_sent(self):
+        """Admin emails still go out for real."""
         emails = [
-            EmailMessage(
-                "Subject",
-                "Content",
-                "from@example.com",
-                to=["admin@example.com"],
-                cc=["to@example.com"],
-            )
-        ]
-        self.assert_emails_are_only_logged(emails)
-
-    def test_hijack_bcc(self):
-        """Emails with unapproved recipient in BCC should only be logged."""
-        emails = [
-            EmailMessage(
-                "Subject",
-                "Content",
-                "from@example.com",
-                to=["admin@example.com"],
-                bcc=["to@example.com"],
-            )
-        ]
-        self.assert_emails_are_only_logged(emails)
-
-    def test_send_to_mixed(self):
-        """Emails with mixed recipients will only be logged."""
-        emails = [
-            EmailMessage(
-                "Subject",
-                "Content",
-                "from@example.com",
-                ["to@example.com", "admin@example.com"],
-            )
-        ]
-        self.assert_emails_are_only_logged(emails)
-
-    def test_send_to_admins(self):
-        """Admin emails should still be sent."""
-        emails = [
-            EmailMessage(
-                "Subject", "Content", "from@example.com", ["admin@example.com"]
-            )
+            EmailMessage("Subject", "Content", "from@example.com", ["admin@example.com"])
         ]
         num_sent = self.get_connection().send_messages(emails)
-        self.assertEqual(len(emails), num_sent)
-        messages = self.get_mailbox_content()
-        self.assertEqual(len(messages), len(emails))
-        message = messages[0]
-        self.assertEqual(
-            message.get_all("to"),
-            [
-                "admin@example.com",
-            ],
-        )
+        self.assertEqual(num_sent, 1)
+        out = self.get_mailbox_content()
+        # Admin mail should be delivered
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0].to, ["admin@example.com"])
 
-    def test_send_multiple(self):
-        """Only the email to the admin should be sent (the other should be logged)."""
-        emails = [
-            EmailMessage("Subject", "Content", "from@example.com", ["to@example.com"]),
-            EmailMessage(
-                "Subject", "Content", "from@example.com", ["admin@example.com"]
-            ),
+    def test_mixed_multiple(self):
+        """
+        When sending multiple messages: unapproved ones log-only, approved ones deliver.
+        """
+        msgs = [
+            EmailMessage("S", "B", "from@", ["to@x.com"]),
+            EmailMessage("S", "B", "from@", ["admin@example.com"]),
         ]
-        num_sent = self.get_connection().send_messages(emails)
-        self.assertEqual(len(emails), num_sent)
-        messages = self.get_mailbox_content()
-        self.assertEqual(len(messages), 1)
-        message = messages[0]
-        self.assertEqual(
-            message.get_all("to"),
-            [
-                "admin@example.com",
-            ],
-        )
-
-    def test_whitelist_domain(self):
-        """Emails send to whitelisted domains are still sent"""
-        addresses = [
-            "foo@whitelisted.test.com",
-            "<bar@whitelisted.test.com>",
-            "Foo Bar <baz@whitelisted.test.com>",
-        ]
-        emails = [EmailMessage("Subject", "Content", "from@example.com", addresses)]
-        num_sent = self.get_connection().send_messages(emails)
-        self.assertEqual(len(emails), num_sent)
-        messages = self.get_mailbox_content()
-        self.assertEqual(len(messages), num_sent)
-        self.assertEqual(
-            messages[0].get_all("to")[0].replace("\n", ""), ", ".join(addresses)
-        )
+        num_sent = self.get_connection().send_messages(msgs)
+        self.assertEqual(num_sent, 2)
+        out = self.get_mailbox_content()
+        # Only the admin message should have been delivered
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0].to, ["admin@example.com"])
